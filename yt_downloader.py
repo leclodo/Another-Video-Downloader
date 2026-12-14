@@ -500,6 +500,7 @@ T = {
         "pl_all": "Tout cocher", "pl_none": "Tout décocher", "pl_add": "Ajouter ({n})", "pl_cancel": "Annuler",
         "dup_title": "Déjà téléchargé", "dup_msg": "« {name} » existe déjà dans ce dossier.\n\nLe télécharger à nouveau ?",
         "rename_title": "Renommer le fichier",
+        "title_edit_tip": "Double-clic : modifier le nom du fichier",
         "rename_prompt": "Nom du fichier (sans extension) :",
         "tip_rename": "Renommer le fichier",
         "tip_folder": "Dossier d'enregistrement :",
@@ -714,6 +715,7 @@ T = {
         "pl_all": "Select all", "pl_none": "Select none", "pl_add": "Add ({n})", "pl_cancel": "Cancel",
         "dup_title": "Already downloaded", "dup_msg": "\"{name}\" already exists in this folder.\n\nDownload it again?",
         "rename_title": "Rename file",
+        "title_edit_tip": "Double-click: edit the file name",
         "rename_prompt": "File name (without extension):",
         "tip_rename": "Rename file",
         "tip_folder": "Save folder:",
@@ -3460,11 +3462,16 @@ class App(tk.Tk):
             self.title_lbl.config(text=text)
         self._full_title = ""
         self._set_title = set_title
-        Tooltip(self.title_lbl, lambda: self._full_title
-                if " ".join(self.title_lbl.cget("text").split()) != " ".join(self._full_title.split()) else "")
+        def title_tip():
+            cut = " ".join(self.title_lbl.cget("text").split()) != " ".join(self._full_title.split())
+            can = bool(self.current) and not self.current.get("playlist")
+            return "\n\n".join(t for t in ((self._full_title if cut else ""), (tr("title_edit_tip") if can else "")) if t)
+        Tooltip(self.title_lbl, title_tip)
+        self.title_lbl.bind("<Double-Button-1>", self._edit_title)
         mid.bind("<Configure>", fit_title)
         facts = tk.Frame(meta, bg=CARD)  # one line: upload date | duration | estimated size
         facts.pack(anchor="w", pady=(10, 0))
+        self._title_facts = facts
         self.date_lbl = lbl(facts, "", 11, MUTED, anchor="w")
         self.date_lbl.grid(row=0, column=0, sticky="w")
         self.len_lbl = lbl(facts, "", 11, MUTED, anchor="w")
@@ -4436,14 +4443,50 @@ class App(tk.Tk):
         for it in self.items:
             it["row"].refresh()
 
+    # --- preview title: double-click = edit the name the file will get (Enter / click away = save, Esc = cancel)
+    def _edit_title(self, _e=None):
+        c = self.current
+        if not c or c.get("playlist") or getattr(self, "_title_entry", None):
+            return
+        self.title_lbl.pack_forget()
+        e = self._title_entry = tk.Entry(
+            self.title_lbl.master, font=(FONT, 12, "bold"), bg=CARD2, fg=FG, insertbackground=FG, relief="flat",
+            highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT,
+            width=max(20, int(self.title_lbl.cget("wraplength")) // 9))
+        e.insert(0, c.get("custom_name") or make_name(c))
+        e.pack(anchor="w", before=self._title_facts, ipady=3)
+        e.bind("<Return>", lambda ev: self._finish_title_edit(True))
+        e.bind("<Escape>", lambda ev: self._finish_title_edit(False))
+        e.bind("<FocusOut>", lambda ev: self._finish_title_edit(True))
+        e.focus_set()
+        e.select_range(0, "end")
+        e.icursor("end")
+
+    def _finish_title_edit(self, save):
+        e = getattr(self, "_title_entry", None)
+        if e is None:
+            return
+        self._title_entry = None
+        new = clean_name(e.get().strip())              # no emojis / forbidden characters in file names
+        e.destroy()
+        self.title_lbl.pack(anchor="w", before=self._title_facts)
+        c = self.current
+        if save and new and c and not c.get("playlist") and new != (c.get("custom_name") or make_name(c)):
+            c["custom_name"] = new
+            log(f"file name edited from the preview: {new}")
+        if c:
+            self._set_title(c.get("custom_name") or c["title"])
+
     def _refresh_info(self):
+        if getattr(self, "_title_entry", None):
+            self._finish_title_edit(False)
         c = self.current
         if c and c.get("playlist"):
             self._set_title(c["title"])
             self.len_lbl.config(text=tr("pl_count", n=len(c["entries"])))
             self.date_lbl.config(text=c["channel"])
         elif c:
-            self._set_title(c["title"])
+            self._set_title(c.get("custom_name") or c["title"])
             self.len_lbl.config(text=tr("live_tag") if c.get("is_live") else fmt_hms(c["duration"]))
             self.date_lbl.config(text=c["upload_date"])
         else:
@@ -5763,6 +5806,7 @@ class App(tk.Tk):
     def _add_single(self, c):
         if not c:
             return False
+        self._finish_title_edit(True)             # a name still being typed in the preview counts
         if not self._refresh_trim():  # impossible trim: the fields are shown in red
             return False
         start = self.start_in.seconds() if self.use_start.get() else None
@@ -5777,8 +5821,8 @@ class App(tk.Tk):
         trimmed = start is not None or end is not None
         item = {**c,
                 # default file name from the template in the settings (e.g. "{title} - {channel}")
-                "name": make_name(c) + (tr("trim_suffix") if trimmed else ""),
-                "trimmed": trimmed, "custom": False,
+                "name": c.get("custom_name") or (make_name(c) + (tr("trim_suffix") if trimmed else "")),
+                "trimmed": trimmed, "custom": bool(c.get("custom_name")),
                 "outdir": self.outdir.get(),  # folder chosen when the line is added (later changes don't move it)
                 "quality": self.quality_keys[self.quality.current()],
                 "qualities": list(self.quality_keys),
