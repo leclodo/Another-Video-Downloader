@@ -8,7 +8,12 @@ rem ffmpeg.exe and ffprobe.exe are used from this folder if present,
 rem otherwise they are downloaded once from gyan.dev (about 90 MB).
 rem deno.exe (JavaScript runtime, required by YouTube for full speed) is downloaded once from GitHub if missing.
 
-python -m pip install -U pyinstaller "yt-dlp[default]" pillow pystray
+if "%~1"=="portable" goto do_portable
+if "%~1"=="installer" goto do_installer
+
+rem pip check is skipped when everything is already installed (use: build_all.bat update  to upgrade)
+if /i "%~1"=="update" (python -m pip install -U pyinstaller "yt-dlp[default]" pillow pystray) else (python -m pip install pyinstaller "yt-dlp[default]" pillow pystray -q)
+rem "yt-dlp[default]" pillow pystray
 if errorlevel 1 (
   echo pip failed.
   pause
@@ -51,19 +56,22 @@ if not exist deno.exe (
 )
 
 echo.
-echo === [1/2] Portable version ===
-python -m PyInstaller --onefile --name "Another-Video-Downloader-Portable" --noconfirm --clean --windowed --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py
-if errorlevel 1 (
-  echo PyInstaller failed ^(portable^).
+echo === Building portable + installer exe in parallel (logs: build_portable.log / build_installer.log) ===
+for %%F in (portable.end installer.end portable.fail installer.fail) do if exist %%F del %%F
+start "" /b cmd /c ""%~f0" portable"
+start "" /b cmd /c ""%~f0" installer"
+:wait
+if exist portable.end if exist installer.end goto waited
+timeout /t 2 /nobreak >nul
+goto wait
+:waited
+if exist portable.fail (
+  echo PyInstaller failed ^(portable^), see build_portable.log
   pause
   exit /b 1
 )
-
-echo.
-echo === [2/2] Installer version ===
-python -m PyInstaller --onedir --name "Another Video Downloader" --noconfirm --clean --windowed --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py
-if errorlevel 1 (
-  echo PyInstaller failed ^(installer^).
+if exist installer.fail (
+  echo PyInstaller failed ^(installer^), see build_installer.log
   pause
   exit /b 1
 )
@@ -93,3 +101,15 @@ echo Done:
 echo   dist\Another-Video-Downloader-Portable.exe
 echo   dist\Another-Video-Downloader-Installer.exe
 pause
+
+:do_portable
+python -m PyInstaller --onefile --name "Another-Video-Downloader-Portable" --noconfirm --windowed --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py > build_portable.log 2>&1
+if errorlevel 1 echo fail > portable.fail
+echo end > portable.end
+exit /b
+
+:do_installer
+python -m PyInstaller --onedir --name "Another Video Downloader" --noconfirm --windowed --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py > build_installer.log 2>&1
+if errorlevel 1 echo fail > installer.fail
+echo end > installer.end
+exit /b

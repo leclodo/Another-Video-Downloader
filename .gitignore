@@ -13,3 +13,7 @@ ffmpeg_dl*
 deno.exe
 deno_dl*
 delete*
+
+build_*.log
+*.end
+*.fail
