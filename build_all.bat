@@ -1,6 +1,8 @@
 @echo off
-rem Builds the INSTALLER (Another-Video-Downloader-Installer.exe) : fast start, Start menu shortcut, uninstaller.
-rem Needs Inno Setup 6 (free): https://jrsoftware.org/isdl.php  or:  winget install JRSoftware.InnoSetup
+rem Builds BOTH versions in one go:
+rem   dist\Another-Video-Downloader-Portable.exe   (single file, no installation)
+rem   dist\Another-Video-Downloader-Installer.exe  (installer: Start menu shortcut, uninstaller)
+rem Needs Inno Setup 6 (free) for the installer: https://jrsoftware.org/isdl.php  or:  winget install JRSoftware.InnoSetup
 rem Put this file, installer.iss, make_icon.py and the fonts folder next to yt_downloader.py, then double-click it.
 rem ffmpeg.exe and ffprobe.exe are used from this folder if present,
 rem otherwise they are downloaded once from gyan.dev (about 90 MB).
@@ -48,9 +50,20 @@ if not exist deno.exe (
   exit /b 1
 )
 
-python -m PyInstaller --noconfirm --clean --onedir --windowed --name "Another Video Downloader" --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py
+echo.
+echo === [1/2] Portable version ===
+python -m PyInstaller --onefile --name "Another-Video-Downloader-Portable" --noconfirm --clean --windowed --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py
 if errorlevel 1 (
-  echo PyInstaller failed.
+  echo PyInstaller failed ^(portable^).
+  pause
+  exit /b 1
+)
+
+echo.
+echo === [2/2] Installer version ===
+python -m PyInstaller --onedir --name "Another Video Downloader" --noconfirm --clean --windowed --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py
+if errorlevel 1 (
+  echo PyInstaller failed ^(installer^).
   pause
   exit /b 1
 )
@@ -63,7 +76,7 @@ if not defined ISCC if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" set
 if not defined ISCC (
   echo.
   echo Inno Setup 6 not found. Install it ^(winget install JRSoftware.InnoSetup^) and run this file again.
-  echo The program itself is ready in dist\Another Video Downloader\
+  echo The portable version is ready: dist\Another-Video-Downloader-Portable.exe
   pause
   exit /b 1
 )
@@ -76,5 +89,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Done: dist\Another-Video-Downloader-Installer.exe
+echo Done:
+echo   dist\Another-Video-Downloader-Portable.exe
+echo   dist\Another-Video-Downloader-Installer.exe
 pause

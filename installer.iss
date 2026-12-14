@@ -1,4 +1,4 @@
-; Inno Setup script - built by build_installer.bat
+; Inno Setup script - built by build_all.bat
 #define AppName "Another Video Downloader"
 #define AppVersion "1.3.3"
 #define AppExe "Another Video Downloader.exe"
