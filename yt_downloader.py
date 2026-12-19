@@ -409,6 +409,8 @@ T = {
                      "(expérimental, plus lourd au démarrage).",
         "live_tag": "● DIRECT",
         "live_cb": "Depuis le début du direct",
+        "chat_cb": "Télécharger le chat", "chat_dl": "Récupération du chat…",
+        "tip_chat": "Enregistre le chat de la VOD à côté de la vidéo (fichier .chat.json), calé sur la découpe.",
         "live_set": "Direct : début de l'enregistrement",
         "live_short_start": "Du début", "live_short_now": "Maintenant",
         "stopping_live": "Arrêt du direct…", "finalizing": "Création du MP4…",
@@ -624,6 +626,8 @@ T = {
                      "(experimental, heavier at startup).",
         "live_tag": "● LIVE",
         "live_cb": "From the start of the stream",
+        "chat_cb": "Download the chat", "chat_dl": "Getting the chat…",
+        "tip_chat": "Saves the VOD's chat next to the video (.chat.json file), aligned with the trim.",
         "live_set": "Live: where recording starts",
         "live_short_start": "From start", "live_short_now": "From now",
         "stopping_live": "Stopping the live…", "finalizing": "Creating the MP4…",
@@ -840,6 +844,7 @@ COOKIES_BROWSER = ""                 # browser whose cookies yt-dlp uses ("" = n
 COMPAT_EDIT = True                   # prefer H.264 + AAC (opens in Premiere & co)
 FAST_TRIM = True                     # trim: cut at keyframes without re-encoding (fast) instead of frame-accurate
 LIVE_FROM_START = False              # live streams: record from the very start (yt-dlp --live-from-start)
+CHAT_TWITCH = False                  # Twitch VODs: also save the chat replay (.chat.json); last choice kept
 NOTIFY_SOUND = True                  # sound when a download is finished
 NOTIFY_VOL = 80                      # volume (0-100) of the "finished" sound
 NOTIFY_STYLE = 1                     # look of the popup (1 card, 2 strip, 3 solid)
@@ -1597,8 +1602,112 @@ def save_settings(**kw):
         pass
 
 
+TWITCH_GQL_ID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp"   # public client id of the twitch.tv website
+
+
+def twitch_vod_id(url):
+    """Id of a Twitch VOD link (twitch.tv/videos/123...), else None (clips, channels, other sites)."""
+    m = re.search(r"twitch\.tv/(?:[^/?#]+/)?(?:videos|v)/(\d+)", url or "")
+    return m.group(1) if m else None
+
+
+def media_duration(path):
+    """Length of a media file in seconds (ffprobe), None if unknown."""
+    fp = shutil.which("ffprobe")
+    if not fp:
+        return None
+    try:
+        out = subprocess.run([fp, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                             capture_output=True, text=True, timeout=60,
+                             creationflags=0x08000000 if sys.platform.startswith("win") else 0).stdout
+        return float(out.strip())
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
+def fetch_twitch_chat(vod_id, start, end, path, cancelled=lambda: False):
+    """Saves the chat replay of a Twitch VOD between start and end (seconds in the VOD) as JSON. Times in the
+    file are relative to `start`, the first image of the downloaded video. The range is split into chunks
+    read in parallel (one request = about 60 messages). Returns the number of messages."""
+    fields = ("edges{cursor node{id contentOffsetSeconds commenter{displayName} "
+              "message{fragments{text}}}} pageInfo{hasNextPage}")
+
+    def gql(args):
+        q = 'query{video(id:"%s"){comments(%s){%s}}}' % (vod_id, args, fields)
+        for attempt in range(4):
+            try:
+                req = Request("https://gql.twitch.tv/gql", data=json.dumps({"query": q}).encode(),
+                              headers={"Client-ID": TWITCH_GQL_ID, "Content-Type": "application/json"})
+                with urlopen(req, timeout=30) as r:
+                    data = json.loads(r.read())
+                video = (data.get("data") or {}).get("video")
+                if video is None:
+                    raise RuntimeError("chat: VOD not found / " + json.dumps(data.get("errors"))[:200])
+                return video.get("comments") or {"edges": [], "pageInfo": {}}
+            except Exception as e:
+                if attempt == 3 or "not found" in str(e):
+                    raise
+                time.sleep(1 + attempt * 2)
+
+    start, end = max(float(start), 0.0), float(end)
+    span = max(end - start, 1.0)
+    k = max(1, min(4, int(span // 600)))          # ~10 min per chunk, 4 at most (more = throttled by Twitch)
+    bounds = [start + span * i / k for i in range(k + 1)]
+    found, lock = {}, threading.Lock()
+
+    def chunk(a, b):
+        # Too many requests: Twitch answers an EMPTY page saying "no next page" instead of an error. An empty
+        # page is therefore retried (after a pause, from the last time read); a real end is a non-empty page
+        # without a next one.
+        pos, cursor, empties = a, None, 0
+        while True:
+            if cancelled():
+                raise Cancelled()
+            c = gql('after:"%s"' % cursor) if cursor else gql("contentOffsetSeconds:%d" % int(pos))
+            edges = c.get("edges") or []
+            last = None
+            with lock:
+                for e in edges:
+                    n = e["node"]
+                    last = n["contentOffsetSeconds"]
+                    if a <= last and (last < b or (b >= end and last <= end)):   # the last part keeps `end`
+                        text = "".join(f.get("text") or "" for f in (n.get("message") or {}).get("fragments") or [])
+                        who = (n.get("commenter") or {}).get("displayName") or ""
+                        found[n["id"]] = (last, who, text)
+            if not edges:
+                empties += 1
+                if empties > 5:
+                    log(f"twitch chat: still empty at {pos:.0f} s, part {a:.0f}-{b:.0f} s ends here", "warning")
+                    return
+                cursor = None
+                time.sleep(1.5 * empties)
+                continue
+            empties = 0
+            pos = max(pos, last)
+            if last >= b or not (c.get("pageInfo") or {}).get("hasNextPage") or not edges[-1].get("cursor"):
+                return
+            cursor = edges[-1]["cursor"]
+
+    t0 = time.monotonic()
+    with ThreadPoolExecutor(max_workers=k) as ex:
+        for f in [ex.submit(chunk, bounds[i], bounds[i + 1]) for i in range(k)]:
+            f.result()
+    msgs = sorted(found.values(), key=lambda m: m[0])
+    out = {"format": "vod-chat", "version": 1, "source": "twitch", "vod_id": vod_id,
+           "start": round(start, 3), "end": round(end, 3), "count": len(msgs),
+           "fields": ["t", "user", "text"],
+           "messages": [[round(m[0] - start, 3), m[1], m[2]] for m in msgs]}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp, path)
+    log(f"twitch chat: {len(msgs)} messages for {start:.0f}-{end:.0f} s, {k} parts, "
+        f"{time.monotonic() - t0:.1f} s -> {path}")
+    return len(msgs)
+
+
 QUEUE_KEYS = ("url", "title", "channel", "view_count", "duration", "upload_date", "date_raw", "name", "custom",
-              "trimmed", "start", "end", "quality", "qualities", "outdir", "is_live", "live_from_start", "no_trim",
+              "trimmed", "start", "end", "quality", "qualities", "outdir", "is_live", "live_from_start", "no_trim", "chat",
               "pl_color", "playlist", "thumb_url", "sizes", "started", "final_base", "filepath", "added")
 
 
@@ -1742,7 +1851,7 @@ def latest_ffmpeg():
 FFMPEG_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 
 
-APP_VERSION = "1.3.4"
+APP_VERSION = "1.4.0"
 APP_REPO = "leclodo/Another-Video-Downloader"
 APP_RELEASES_URL = f"https://github.com/{APP_REPO}/releases"
 
@@ -2829,7 +2938,7 @@ class QueueRow(tk.Frame):
             frac, text, color = 1.0, tr(key), FG
         elif key == "cancelled":          # paused: orange bar up to the percentage reached
             frac, text, color = self.last_pct / 100, f"{self.last_pct:.0f}%", FG
-        elif key in ("stopping", "stopping_live", "finalizing"):
+        elif key in ("stopping", "stopping_live", "finalizing", "chat_dl"):
             frac, text, color = (1.0 if getattr(self, "was_rec", False) else self.last_pct / 100), tr(key), FG
         elif key == "error":
             text, color = tr(key), RED
@@ -3016,6 +3125,8 @@ class App(tk.Tk):
         NOTIFY_SOUND = saved.get("notify_sound", saved.get("notify", True)) is not False
         NOTIFY_TOAST = saved.get("notify_toast", saved.get("notify", True)) is not False
         LIVE_FROM_START = bool(saved.get("live_start"))
+        global CHAT_TWITCH
+        CHAT_TWITCH = bool(saved.get("chat_twitch"))
         FAST_TRIM = bool(saved.get("fast_trim", True))
         VIDEO_CODEC = saved.get("codec") or ("h264" if saved.get("compat_edit", True) is not False else "best")
         if VIDEO_CODEC not in ("h264", "best", "vp9", "av1"):
@@ -3522,6 +3633,23 @@ class App(tk.Tk):
         self._t(self.live_cb, "live_cb")
         self.live_cb.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.live_cb.grid_remove()
+
+        # Twitch VOD: also save its chat replay (the choice is remembered)
+        self.chat_row = tk.Frame(opts, bg=CARD)
+        self.chat_var = tk.BooleanVar(value=CHAT_TWITCH)
+
+        def chat_toggled():
+            global CHAT_TWITCH
+            CHAT_TWITCH = bool(self.chat_var.get())
+            save_settings(chat_twitch=CHAT_TWITCH)
+        cb = tk.Checkbutton(self.chat_row, variable=self.chat_var, command=chat_toggled, bg=CARD, fg=FG,
+                            selectcolor=CARD2, activebackground=CARD, activeforeground=FG, highlightthickness=0,
+                            bd=0, font=(FONT, 11), anchor="w")
+        self._t(cb, "chat_cb")
+        cb.pack(side="left")
+        help_bubble(self.chat_row, lambda: tr("tip_chat")).pack(side="left", padx=(6, 0))
+        self.chat_row.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.chat_row.grid_remove()
 
         # --- one line: folder + path (left), add / download (right); extra space below while the
         # queue is hidden
@@ -5560,6 +5688,11 @@ class App(tk.Tk):
             for w_ in self.trim_widgets:
                 w_.grid()
             self.live_cb.grid_remove()
+        if twitch_vod_id(url) and not self.current["is_live"]:
+            self.chat_var.set(CHAT_TWITCH)
+            self.chat_row.grid()
+        else:
+            self.chat_row.grid_remove()
         self._update_trim_availability()  # (a playlist had switched the trim off)
         self._refresh_trim()
         self._refresh_info()
@@ -5587,6 +5720,7 @@ class App(tk.Tk):
         else:
             self._playlist_preview()
         self.live_cb.grid_remove()
+        self.chat_row.grid_remove()
         for w_ in self.trim_widgets:          # (a live had hidden them)
             w_.grid()
         self.use_start.set(False)
@@ -5829,6 +5963,8 @@ class App(tk.Tk):
                 "start": start, "end": end, "status": "waiting", "cancel": False}
         if c.get("is_live"):
             item["live_from_start"] = bool(self.live_var.get())
+        elif twitch_vod_id(c.get("url")) and self.chat_var.get():
+            item["chat"] = True
         row = QueueRow(self.list_frame, item, self)
         row.pack(fill="x")
         item["row"] = row
@@ -6262,6 +6398,7 @@ class App(tk.Tk):
         it["thread"] = threading.get_ident()
         attempt = 0
         while True:
+            it.pop("clip_start", None)
             try:
                 it["filepath"] = self._download(it, it["outdir"] or default_dir)
                 break
@@ -6287,6 +6424,8 @@ class App(tk.Tk):
                 return
             if COMPAT_EDIT and it["quality"] != "mp3" and not it.get("is_live") and it["filepath"]:
                 it["filepath"] = self._ensure_compat(it, it["filepath"])
+            if it.get("chat") and it["filepath"] and twitch_vod_id(it["url"]):
+                self._save_chat(it)
             log(f"download finished: {it['filepath']}")
             it.pop("dup_name", None)
             it["status"] = "done"
@@ -6296,6 +6435,23 @@ class App(tk.Tk):
                 log("download thread ended after force-stop (ignored)", "debug")
                 return
             self._conclude(it, e)
+
+    def _save_chat(self, it):
+        """Twitch VOD with "Download the chat": <video>.chat.json next to the file. A failure only goes to
+        the logs: the video itself is fine."""
+        self.events.put(("status", it, "chat_dl"))
+        start = it.get("clip_start")          # real first image (the fast trim may move the cut to a keyframe)
+        if start is None:
+            start = it.get("start") or 0
+        end = it.get("end") if it.get("end") is not None else (it.get("duration") or 0)
+        if end <= start:                      # duration unknown: up to the file's real length
+            end = start + (media_duration(it["filepath"]) or 0)
+        path = os.path.splitext(it["filepath"])[0] + ".chat.json"
+        try:
+            fetch_twitch_chat(twitch_vod_id(it["url"]), start, end, path,
+                              cancelled=lambda: it["cancel"] or self.stop_requested)
+        except Exception as e:
+            log("twitch chat failed: " + "".join(traceback.format_exception(type(e), e, e.__traceback__)), "warning")
 
     NET_WORDS = ("timed out", "timeout", "connection", "temporary failure", "getaddrinfo", "network", "http error 5",
                  "incompleteread", "ssl", "reset by peer", "remote end closed", "eof occurred")
@@ -7161,6 +7317,7 @@ class App(tk.Tk):
                         offset = math.floor(kf * 1000) / 1000
             except Exception:
                 log("twitch fast path: keyframe lookup failed, cutting at the asked time", "warning")
+        it["clip_start"] = first_t + offset             # time in the VOD of the file's first image (chat sync)
         cmd = [ff, "-y", "-v", "error", "-nostdin", "-i", joined,
                "-ss", f"{offset:.3f}", "-t", f"{length:.3f}"]
         if FAST_TRIM:
