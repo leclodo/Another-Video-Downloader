@@ -17,3 +17,4 @@ delete*
 build_*.log
 *.end
 *.fail
+version_info.txt

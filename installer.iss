@@ -7,7 +7,10 @@
 AppId={{6D1F3C52-8B0A-4E57-9A43-2C7B5E1A9D01}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppPublisher=le-clodo
+AppPublisher=leclodo
+VersionInfoCompany=leclodo
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName={#AppName}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes

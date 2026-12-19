@@ -21,6 +21,12 @@ if errorlevel 1 (
 )
 
 python make_icon.py
+python make_version.py
+if not exist version_info.txt (
+  echo version_info.txt could not be created - is make_version.py next to this file?
+  pause
+  exit /b 1
+)
 if not exist icon.ico (
   echo icon.ico could not be created - is make_icon.py next to this file?
   pause
@@ -101,15 +107,16 @@ echo Done:
 echo   dist\Another-Video-Downloader-Portable.exe
 echo   dist\Another-Video-Downloader-Installer.exe
 pause
+exit /b 0
 
 :do_portable
-python -m PyInstaller --onefile --name "Another-Video-Downloader-Portable" --noconfirm --windowed --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py > build_portable.log 2>&1
+python -m PyInstaller --onefile --name "Another-Video-Downloader-Portable" --noconfirm --windowed --icon icon.ico --version-file version_info.txt --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py > build_portable.log 2>&1
 if errorlevel 1 echo fail > portable.fail
 echo end > portable.end
 exit /b
 
 :do_installer
-python -m PyInstaller --onedir --name "Another Video Downloader" --noconfirm --windowed --icon icon.ico --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py > build_installer.log 2>&1
+python -m PyInstaller --onedir --name "Another Video Downloader" --noconfirm --windowed --icon icon.ico --version-file version_info.txt --add-data "icon.ico;." --add-data "fonts;fonts" --collect-all yt_dlp --collect-all yt_dlp_ejs --hidden-import pystray._win32 --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." yt_downloader.py > build_installer.log 2>&1
 if errorlevel 1 echo fail > installer.fail
 echo end > installer.end
 exit /b
