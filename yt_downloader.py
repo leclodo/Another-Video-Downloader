@@ -793,10 +793,10 @@ def existing_media(outdir, base):
     return None
 
 
-def free_name(outdir, base):
-    """'name' -> 'name - 2', 'name - 3'... the first one not downloaded yet."""
+def free_name(outdir, base, taken=()):
+    """'name' -> 'name - 2', 'name - 3'... the first one not downloaded yet (nor in `taken`)."""
     n = 2
-    while existing_media(outdir, f"{base} - {n}"):
+    while f"{base} - {n}" in taken or existing_media(outdir, f"{base} - {n}"):
         n += 1
     return f"{base} - {n}"
 
@@ -1758,6 +1758,25 @@ def norm_url(u):
     return u.split("#")[0].rstrip("/")
 
 
+def same_dir(a, b):
+    def key(d):
+        return os.path.normcase(os.path.abspath(d or ""))
+    return key(a) == key(b)
+
+
+def same_clip(entry, start, end, duration=None):
+    """Same part of the video? `entry` = queue line or history entry; None = from the start / to the end."""
+    if "start" not in entry:                  # history written before the trim was saved in it
+        title = entry.get("title") or ""
+        cut = any(title.endswith(t["trim_suffix"]) for t in T.values())
+        return not cut or bool(start or end is not None)
+
+    def span(s, e, dur):
+        return (round(s or 0), None if e is None or (dur and e >= int(dur)) else round(e))
+    return (span(entry.get("start"), entry.get("end"), entry.get("duration") or duration)
+            == span(start, end, duration or entry.get("duration")))
+
+
 def add_history(item):
     """Newest first, 300 entries at most (history.json next to the settings)."""
     path = item.get("filepath")
@@ -1765,7 +1784,8 @@ def add_history(item):
         return
     data = [e for e in load_history() if e.get("path") != path]
     data.insert(0, {"title": item.get("name") or os.path.basename(path), "path": path, "url": item.get("url") or "",
-                    "date": time.strftime("%Y-%m-%d %H:%M"), "quality": item.get("quality") or ""})
+                    "date": time.strftime("%Y-%m-%d %H:%M"), "quality": item.get("quality") or "",
+                    "start": item.get("start"), "end": item.get("end"), "duration": item.get("duration") or 0})
     save_history(data)
 
 
@@ -3092,6 +3112,7 @@ class App(tk.Tk):
         self.lock = threading.Lock()
         self.items = []                  # queue items
         self._auto_h = None
+        self._stick_end = False          # keeps the queue on its last lines during a window resize
         self._sized = False              # window sized once at launch, then left to the user
         self.sort_col, self.sort_desc = None, False
         self.sort_heads = {}             # column -> (header label, i18n key)
@@ -3312,7 +3333,8 @@ class App(tk.Tk):
         _ADDED[0] = max([_ADDED[0]] + [it.get("added", 0) for it in self.items])
         if self.items:
             self._refresh_queue()                 # the queue is shown only when it has lines
-            self.canvas.yview_moveto(0)
+            self.update_idletasks()
+            self.canvas.yview_moveto(1.0)         # on the last lines added
         log(f"queue restored: {len(self.items)} line(s)")
 
     def _quit(self):
@@ -3712,7 +3734,8 @@ class App(tk.Tk):
             self.canvas.configure(scrollregion=self.canvas.bbox("all")), self._update_scrollbar()))
         win = self.canvas.create_window((0, 0), window=self.list_frame, anchor="nw")
         self.canvas.bind("<Configure>", lambda e: (
-            self.canvas.itemconfig(win, width=e.width), self._update_scrollbar()))
+            self.canvas.itemconfig(win, width=e.width), self._update_scrollbar(),
+            self._stick_end and self.canvas.yview_moveto(1.0)))
         self.canvas.configure(yscrollcommand=self.sb.set)
         self.canvas.pack(side="left", fill="both", expand=True)  # scrollbar is packed on demand
         self.bind_all("<MouseWheel>", self._on_wheel)
@@ -4688,21 +4711,25 @@ class App(tk.Tk):
         if self._sized:
             return
         self._sized = True
-        self._base_h = base_h = self.winfo_reqheight()
+        base_h = self.winfo_reqheight()
         self.minsize(WIDTH, base_h)  # never smaller than the interface needs without the queue
         self.geometry(f"{WIDTH}x{base_h}")
         self._auto_h = base_h               # height set by the app itself (None once the user resized)
 
-    def _ensure_fits(self, vis=1, row_h=0):
-        """The window grows with the queue (up to MAX_VISIBLE lines, then the list scrolls) and shrinks
-        back when lines are removed - unless the user resized it by hand. Minimum: 1 line + the buttons."""
+    def _ensure_fits(self):
+        """The window grows with its content (queue up to MAX_VISIBLE lines, then the list scrolls) and
+        shrinks back with it - unless the user made it taller by hand. It never gets smaller than that."""
+        at_end = self.queue_visible and self.canvas.yview()[1] >= 0.999
         self.update_idletasks()
         need = min(self.winfo_reqheight(), self.winfo_screenheight() - 100)
-        self.minsize(WIDTH, max(self._base_h, need - (vis - 1) * row_h))
+        self.minsize(WIDTH, need)
         if self.state() == "zoomed":
             return
         cur = self.winfo_height()
         if need > cur or (self._auto_h is not None and cur == self._auto_h and need < cur):
+            if at_end:                       # on the last lines: stay there while the window resizes
+                self._stick_end = True
+                self.after(400, lambda: setattr(self, "_stick_end", False))
             self.geometry(f"{self.winfo_width()}x{need}")
             self._auto_h = need
 
@@ -4736,22 +4763,19 @@ class App(tk.Tk):
             if self.queue_visible:
                 self.queue_box.pack_forget()
                 self.queue_visible = False
-                self.minsize(WIDTH, self._base_h)
-                if self._auto_h is not None and self.state() != "zoomed" and self.winfo_height() == self._auto_h:
-                    self.geometry(f"{self.winfo_width()}x{self._base_h}")
-                    self._auto_h = self._base_h
+                self._ensure_fits()
         else:
             if not self.queue_visible:
                 self.queue_box.pack(fill="both", expand=True)
                 self.queue_visible = True
             self.update_idletasks()
-            # the queue box takes all the free space; it needs at least 1 line
+            # the queue box takes all the free space; its first MAX_VISIBLE lines always fit
             row_h = self.items[0]["row"].winfo_reqheight()
             vis = min(n, MAX_VISIBLE)
             self.canvas.config(height=vis * row_h)
             self.update_idletasks()
             self._update_scrollbar()
-            self._ensure_fits(vis, row_h)
+            self._ensure_fits()
 
     def _on_wheel(self, e):
         if self.list_frame.winfo_reqheight() > self.canvas.winfo_height():
@@ -5696,6 +5720,7 @@ class App(tk.Tk):
         self._update_trim_availability()  # (a playlist had switched the trim off)
         self._refresh_trim()
         self._refresh_info()
+        self._ensure_fits()                   # the card height changes (chat row, live...): never at the queue's expense
 
     def _playlist_preview(self):
         """No usable thumbnail: the card shows the playlist icon, in the colour the lines will get."""
@@ -5733,6 +5758,7 @@ class App(tk.Tk):
         self.quality.current(self.quality_keys.index("1080p"))
         self._refresh_trim()
         self._refresh_info()
+        self._ensure_fits()
 
     def _load_row_thumbs(self, items):
         jobs = [(id(it), it["thumb_url"]) for it in items if it.get("thumb_url") and not it.get("thumb")]
@@ -5894,18 +5920,34 @@ class App(tk.Tk):
         """An error inside a button / event: written to the Logs window instead of vanishing in the console."""
         log("UI error: " + "".join(traceback.format_exception(exc, val, tb)), "error")
 
-    def _dup_info(self, url):
-        """None, ("queue", None) or ("hist", date) when this video is already in the queue / downloaded."""
+    def _dup_info(self, url, start=None, end=None, duration=None):
+        """None, ("queue", None) or ("hist", date) when this video is already in the queue / downloaded,
+        with the same trim and in the same folder (otherwise it is not a duplicate)."""
         key = norm_url(url)
         if not key:
             return None
+        outdir = self.outdir.get()
         with self.lock:
-            if any(norm_url(it.get("url")) == key and it.get("status") != "done" for it in self.items):
+            if any(norm_url(it.get("url")) == key and it.get("status") != "done"
+                   and same_dir(it.get("outdir"), outdir) and same_clip(it, start, end, duration)
+                   for it in self.items):
                 return ("queue", None)
         for e in load_history():
-            if e.get("url") and norm_url(e["url"]) == key and os.path.exists(e.get("path") or ""):
+            path = e.get("path") or ""
+            if (e.get("url") and norm_url(e["url"]) == key and same_dir(os.path.dirname(path), outdir)
+                    and same_clip(e, start, end, duration) and os.path.exists(path)):
                 return ("hist", e.get("date") or "")
         return None
+
+    def _other_clip(self, it, path):
+        """True when the file `path` is another part of the same video (known from the queue or the history)."""
+        with self.lock:                      # a line that has just finished may not be in the history yet
+            known = [o for o in self.items if o is not it and o.get("status") == "done"]
+        for e in known + load_history():
+            if os.path.normcase(e.get("filepath") or e.get("path") or "") == os.path.normcase(path):
+                return (norm_url(e.get("url")) == norm_url(it.get("url"))
+                        and not same_clip(e, it.get("start"), it.get("end"), it.get("duration")))
+        return False
 
     def _add_playlist(self, c):
         if True:
@@ -5946,7 +5988,7 @@ class App(tk.Tk):
         start = self.start_in.seconds() if self.use_start.get() else None
         end = self.end_in.seconds() if self.use_end.get() else None
 
-        dup = self._dup_info(c.get("url"))
+        dup = self._dup_info(c.get("url"), start, end, c.get("duration"))
         if dup:                                       # same video already in the queue / downloaded
             msg = (tr("dup_queue_msg", name=c.get("title") or "?") if dup[0] == "queue"
                    else tr("dup_hist_msg", name=c.get("title") or "?", date=dup[1]))
@@ -6757,7 +6799,10 @@ class App(tk.Tk):
         else:
             plain = name.replace("%%", "%")
             found = existing_media(outdir, plain)
-            if found:
+            if found and self._other_clip(it, found):    # other trim of the same video: new name, no question
+                name = free_name(outdir, plain).replace("%", "%%")
+                log(f"other trim of the same video, new name: {name}")
+            elif found:
                 holder = {"event": threading.Event(), "yes": False}
                 self.events.put(("ask_dup", it, plain, holder))
                 holder["event"].wait()
@@ -6766,7 +6811,12 @@ class App(tk.Tk):
                     raise Declined()
                 name = free_name(outdir, plain).replace("%", "%%")
                 log(f"already downloaded, new copy: {name}")
-            it["dup_name"] = name
+            with self.lock:                          # name in use by an unfinished line (two trims at once)
+                taken = {o["dup_name"].replace("%%", "%") for o in self.items
+                         if o is not it and o.get("dup_name") and same_dir(o.get("outdir"), outdir)}
+                if name.replace("%%", "%") in taken:
+                    name = free_name(outdir, plain, taken).replace("%", "%%")
+                it["dup_name"] = name
         opts = {
             "outtmpl": name + ".%(ext)s",
             "paths": {"home": outdir, "temp": make_tmp_dir(outdir, video_key(it["url"]))},   # work files go to a hidden sub-folder
